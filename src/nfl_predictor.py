@@ -84,7 +84,7 @@ def calculate_team_stats(df, season):
 
 def main():
 
-    filename = "games.csv"
+    filename = "../data/games.csv"
 
     df = load_data(filename)
 

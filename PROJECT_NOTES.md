@@ -26,7 +26,7 @@ Build a reproducible Python system that ranks NFL teams, predicts individual gam
 
 - Source: NFLverse (`nflreadpy` is an optional Python interface).
 - Historical schedule CSV: https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv
-- Local analysis input: `games_1.csv`; production S3 object: `games.csv`.
+- Local analysis input: `games_1.csv`; production S3 object: `data/games.csv`.
 - Required fields for V1: `season`, `game_type`, `home_team`, `away_team`, `home_score`, `away_score`.
 - Future features may use date, rest days, quarterback, coach, venue and weather when present and available before kickoff.
 - Filter to completed regular-season games for the current team-statistics report. Exclude missing scores; check uniqueness of game IDs and verify that scores really are final before production use.
@@ -123,7 +123,7 @@ The weights are hypotheses, not optimized. Offense, defense and differential ove
 
 ## 7. Complete standalone Python implementation (V1.0 + proposed V1.1)
 
-Save as `nfl_predictor.py`. This consolidates the code discussed in chat; it has not been executed in this document-creation step.
+Save as `src/nfl_predictor.py`. This consolidates the code discussed in chat; it has not been executed in this document-creation step.
 
 ```python
 import pandas as pd
