@@ -1,0 +1,885 @@
+"""
+NFL Super Bowl Prediction Engine - Version 1.6
+
+V1.0: Full-season team statistics
+V1.1: Normalization and weighted Power Score
+V1.2: Recent performance (last N games)
+V1.3: Home and away performance
+V1.4: Strength of schedule (opponent-adjusted winning percentage)
+V1.5: Game-by-game Elo ratings and Elo history
+V1.6: Walk-forward historical backtesting against baseline models
+
+Power scores are relative rankings, not championship probabilities.
+"""
+
+import argparse
+import math
+from pathlib import Path
+import pandas as pd
+
+
+# =======================================================
+# Configuration
+# =======================================================
+
+# Project layout: src/nfl_predictor_v1.6.py, data/games.csv, reports/.
+# Resolve the project directory automatically for every developer.
+BASE_DIR = Path(__file__).resolve().parent.parent
+CSV_FILE = BASE_DIR / "data" / "games.csv"
+REPORT_DIR = BASE_DIR / "reports"
+
+SEASON = 2026
+RECENT_GAMES = 5
+
+# Backtesting defaults. Skip early games until both teams have played
+# at least this many earlier games in the same regular season.
+BACKTEST_MIN_GAMES = 3
+BACKTEST_NUM_SEASONS = 3
+
+# Experimental Elo settings: start each team equally at the beginning
+# of the selected season. Tune these values using historical backtesting.
+ELO_INITIAL_RATING = 1500.0
+ELO_K_FACTOR = 20.0
+ELO_HOME_ADVANTAGE = 55.0
+
+WEIGHTS = {
+    "win_score": 0.10,
+    "offense_score": 0.15,
+    "defense_score": 0.15,
+    "point_diff_score": 0.10,
+    "recent_score": 0.15,
+    "home_score": 0.05,
+    "away_score": 0.05,
+    "sos_score": 0.10,
+    "elo_score": 0.15,
+}
+
+
+# =======================================================
+# Step 1: Load completed games
+# =======================================================
+
+def load_data(filename):
+    df = pd.read_csv(filename)
+
+    required = {
+        "season", "game_type", "game_id", "gameday", "location",
+        "home_team", "away_team", "home_score", "away_score"
+    }
+
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"Missing CSV columns: {sorted(missing)}")
+
+    # Ignore games without final score data.
+    df = df.dropna(subset=["home_score", "away_score"]).copy()
+
+    df["gameday"] = pd.to_datetime(df["gameday"], errors="raise")
+
+    if df["gameday"].isna().any():
+        raise ValueError("Completed games must have a game date.")
+
+    if df["game_id"].isna().any() or df["game_id"].duplicated().any():
+        raise ValueError("Completed games must have unique game IDs.")
+
+    return df
+
+
+# =======================================================
+# Step 2: Create one row per team per game
+# =======================================================
+
+def prepare_team_games(df, season):
+    season_games = df[
+        (df["season"] == season) &
+        (df["game_type"] == "REG")
+    ].copy()
+
+    # NFLverse marks games as Home or Neutral.
+    location = season_games["location"].astype("string").str.strip().str.lower()
+    if (~location.isin(["home", "neutral"])).any():
+        raise ValueError(
+            "Regular-season games must have location Home or Neutral."
+        )
+
+    if (
+        season_games[["home_team", "away_team"]].isna().any().any()
+        or (season_games["home_team"] == season_games["away_team"]).any()
+    ):
+        raise ValueError("Completed games must have two distinct team names.")
+
+    # V1.4 retains each team's opponent for strength-of-schedule analysis.
+    home = season_games[
+        ["game_id", "gameday", "home_team", "away_team",
+         "home_score", "away_score"]
+    ].copy()
+
+    home.columns = [
+        "game_id", "gameday", "team", "opponent", "points_for", "points_against"
+    ]
+    home["venue"] = "home"
+    home["is_home_team"] = True
+    home.loc[location == "neutral", "venue"] = "neutral"
+
+    away = season_games[
+        ["game_id", "gameday", "away_team", "home_team",
+         "away_score", "home_score"]
+    ].copy()
+
+    away.columns = [
+        "game_id", "gameday", "team", "opponent", "points_for", "points_against"
+    ]
+    away["venue"] = "away"
+    away["is_home_team"] = False
+    away.loc[location == "neutral", "venue"] = "neutral"
+
+    games = pd.concat([home, away], ignore_index=True)
+
+    games["win"] = (
+        games["points_for"] > games["points_against"]
+    ).astype(int)
+
+    games["loss"] = (
+        games["points_for"] < games["points_against"]
+    ).astype(int)
+
+    games["tie"] = (
+        games["points_for"] == games["points_against"]
+    ).astype(int)
+
+    games["point_diff"] = games["points_for"] - games["points_against"]
+
+    return games.sort_values(["gameday", "game_id"])
+
+
+# =======================================================
+# Step 3: Full-season statistics
+# =======================================================
+
+def calculate_team_stats(games):
+    stats = games.groupby("team").agg(
+        games_played=("win", "size"),
+        wins=("win", "sum"),
+        losses=("loss", "sum"),
+        ties=("tie", "sum"),
+        avg_points_for=("points_for", "mean"),
+        avg_points_against=("points_against", "mean"),
+        avg_point_diff=("point_diff", "mean"),
+    )
+
+    stats["win_pct"] = (
+        (stats["wins"] + 0.5 * stats["ties"]) /
+        stats["games_played"]
+    )
+
+    return stats
+
+
+# =======================================================
+# Step 4: Recent performance (from V1.2)
+# =======================================================
+
+def calculate_recent_stats(games, num_games=RECENT_GAMES):
+    if num_games < 1:
+        raise ValueError("Recent game window must be at least 1.")
+
+    recent = (
+        games.sort_values(["gameday", "game_id"])
+        .groupby("team")
+        .tail(num_games)
+    )
+
+    stats = recent.groupby("team").agg(
+        recent_games=("win", "size"),
+        recent_wins=("win", "sum"),
+        recent_losses=("loss", "sum"),
+        recent_ties=("tie", "sum"),
+        recent_avg_points_for=("points_for", "mean"),
+        recent_avg_points_against=("points_against", "mean"),
+        recent_point_diff=("point_diff", "mean"),
+    )
+
+    stats["recent_win_pct"] = (
+        (stats["recent_wins"] + 0.5 * stats["recent_ties"]) /
+        stats["recent_games"]
+    )
+
+    return stats
+
+
+# =======================================================
+# Step 5: Home and away performance (new in V1.3)
+# =======================================================
+
+def calculate_venue_stats(games, venue):
+    if venue not in ("home", "away", "neutral"):
+        raise ValueError("Venue must be home, away or neutral.")
+
+    selected = games[games["venue"] == venue]
+
+    # Reuse the existing team statistics function instead of
+    # duplicating the same calculations for home and away.
+    stats = calculate_team_stats(selected)
+
+    stats = stats.rename(columns={
+        "games_played": "games",
+        "avg_point_diff": "point_diff",
+    })
+
+    stats = stats.add_prefix(f"{venue}_")
+
+    # Retain teams that have not played at this venue.
+    all_teams = pd.Index(games["team"].unique(), name="team")
+    stats = stats.reindex(all_teams)
+
+    count_columns = [
+        f"{venue}_games", f"{venue}_wins",
+        f"{venue}_losses", f"{venue}_ties",
+    ]
+
+    stats[count_columns] = stats[count_columns].fillna(0).astype(int)
+
+    # Rates and average points remain missing for teams with
+    # zero games at this venue; no performance was observed.
+    return stats
+
+
+# =======================================================
+# Step 6: Strength of schedule (new in V1.4)
+# =======================================================
+
+def calculate_strength_of_schedule(games):
+    """Average opponent win percentage across completed games.
+
+    Exclude all games against the team being evaluated from each opponent's
+    record. Count repeated opponents once per matchup, and ties as half a win.
+    Opponents with no other completed games are excluded from the average.
+    This is a retrospective schedule metric, not an official NFL tiebreaker
+    or a forecast of the remaining schedule.
+    """
+    results = []
+
+    for team, team_games in games.groupby("team"):
+        opponent_counts = team_games["opponent"].value_counts()
+        weighted_win_pct = 0.0
+        games_with_data = 0
+
+        for opponent, matchup_count in opponent_counts.items():
+            opponent_games = games[
+                (games["team"] == opponent) &
+                (games["opponent"] != team)
+            ]
+
+            if opponent_games.empty:
+                continue
+
+            # Calculate the opponent's record without games against this team.
+            opponent_win_pct = (
+                opponent_games["win"].sum() +
+                0.5 * opponent_games["tie"].sum()
+            ) / len(opponent_games)
+
+            weighted_win_pct += opponent_win_pct * matchup_count
+            games_with_data += matchup_count
+
+        # No observed opponent strength: leave the raw metric missing.
+        # The Power Score assigns a neutral normalized value in that case.
+        sos_win_pct = (
+            weighted_win_pct / games_with_data
+            if games_with_data else float("nan")
+        )
+
+        results.append({
+            "team": team,
+            "sos_win_pct": sos_win_pct,
+            "sos_games_with_data": games_with_data,
+            "sos_coverage": games_with_data / len(team_games),
+        })
+
+    return pd.DataFrame(
+        results,
+        columns=["team", "sos_win_pct", "sos_games_with_data", "sos_coverage"],
+    ).set_index("team")
+
+
+# =======================================================
+# Step 7: Elo rating system (new in V1.5)
+# =======================================================
+
+def expected_elo_score(rating, opponent_rating):
+    """Expected score (a win = 1, tie = 0.5, loss = 0) from Elo ratings."""
+    return 1.0 / (1.0 + 10.0 ** ((opponent_rating - rating) / 400.0))
+
+
+def calculate_elo_ratings(
+    games,
+    initial_rating=ELO_INITIAL_RATING,
+    k_factor=ELO_K_FACTOR,
+    home_advantage=ELO_HOME_ADVANTAGE,
+):
+    """Process completed games oldest to newest, updating both teams.
+
+    Only completed regular-season games from the selected season are used.
+    All teams start with the same rating; prior seasons are not carried over.
+    Home advantage affects the expected result, not the stored team rating.
+    Neutral-site games have zero home advantage. Ties count as half a win.
+    Ratings use all earlier results, never later results, for each update.
+    No margin-of-victory adjustment is applied in this version.
+    """
+    if not (
+        math.isfinite(initial_rating)
+        and math.isfinite(k_factor)
+        and k_factor > 0
+        and math.isfinite(home_advantage)
+        and home_advantage >= 0
+    ):
+        raise ValueError("Invalid Elo settings.")
+
+    teams = sorted(games["team"].unique())
+    ratings = {team: float(initial_rating) for team in teams}
+    games_played = dict.fromkeys(teams, 0)
+    history = []
+
+    # The prepared data contains two rows per game. Use only the
+    # designated home-team row (also for neutral-site games).
+    home_games = games.loc[games["is_home_team"]].sort_values(
+        ["gameday", "game_id"], kind="stable"
+    )
+
+    for game in home_games.itertuples(index=False):
+        home_team = game.team
+        away_team = game.opponent
+        home_before = ratings[home_team]
+        away_before = ratings[away_team]
+
+        advantage = home_advantage if game.venue == "home" else 0.0
+
+        # Expected score before this game is played, based only on
+        # earlier completed games.
+        expected_home = expected_elo_score(
+            home_before + advantage, away_before
+        )
+
+        actual_home = game.win + 0.5 * game.tie
+
+        # Elo is a zero-sum update: the same points that one team gains
+        # are lost by the other team.
+        change = k_factor * (actual_home - expected_home)
+        ratings[home_team] = home_before + change
+        ratings[away_team] = away_before - change
+        games_played[home_team] += 1
+        games_played[away_team] += 1
+
+        history.append({
+            "game_id": game.game_id,
+            "gameday": game.gameday,
+            "venue": game.venue,
+            "home_team": home_team,
+            "away_team": away_team,
+            "home_points": game.points_for,
+            "away_points": game.points_against,
+            "home_advantage": advantage,
+            "home_elo_before": home_before,
+            "away_elo_before": away_before,
+            "home_expected_score": expected_home,
+            "home_result": actual_home,
+            "home_elo_change": change,
+            "away_elo_change": -change,
+            "home_elo_after": ratings[home_team],
+            "away_elo_after": ratings[away_team],
+        })
+
+    elo_stats = pd.DataFrame(
+        [{"team": team,
+          "elo_rating": ratings[team],
+          "elo_games": games_played[team],
+          "elo_change": ratings[team] - initial_rating}
+         for team in teams],
+        columns=["team", "elo_rating", "elo_games", "elo_change"],
+    ).set_index("team")
+
+    elo_history = pd.DataFrame(history, columns=[
+        "game_id", "gameday", "venue", "home_team", "away_team",
+        "home_points", "away_points", "home_advantage",
+        "home_elo_before", "away_elo_before", "home_expected_score",
+        "home_result", "home_elo_change", "away_elo_change",
+        "home_elo_after", "away_elo_after",
+    ])
+
+    return elo_stats, elo_history
+
+
+# =======================================================
+# Step 8: Normalize statistics to 0-1
+# =======================================================
+
+def normalize(series):
+    minimum = series.min()
+    maximum = series.max()
+
+    if maximum == minimum:
+        return series * 0 + 0.5
+
+    return (series - minimum) / (maximum - minimum)
+
+
+# =======================================================
+# Step 9: Calculate weighted Power Score
+# =======================================================
+
+def calculate_power_score(stats):
+    stats = stats.copy()
+
+    if any(weight < 0 for weight in WEIGHTS.values()):
+        raise ValueError("Weights cannot be negative.")
+
+    if abs(sum(WEIGHTS.values()) - 1.0) > 1e-9:
+        raise ValueError("Power Score weights must total 1.0.")
+
+    stats["win_score"] = normalize(stats["win_pct"])
+    stats["offense_score"] = normalize(stats["avg_points_for"])
+
+    # Lower points allowed means a better defense.
+    stats["defense_score"] = 1 - normalize(stats["avg_points_against"])
+
+    stats["point_diff_score"] = normalize(stats["avg_point_diff"])
+    stats["recent_score"] = normalize(stats["recent_win_pct"])
+
+    # New V1.3 scoring inputs: home and away winning percentages.
+    # A team without venue games receives a neutral score of 0.5.
+    stats["home_score"] = normalize(stats["home_win_pct"]).fillna(0.5)
+    stats["away_score"] = normalize(stats["away_win_pct"]).fillna(0.5)
+
+    # Stronger opponents give a higher SOS score.
+    stats["sos_score"] = normalize(stats["sos_win_pct"]).fillna(0.5)
+
+    # A higher Elo rating means stronger estimated team performance.
+    stats["elo_score"] = normalize(stats["elo_rating"])
+
+    stats["power_score"] = 100 * (
+        WEIGHTS["win_score"] * stats["win_score"] +
+        WEIGHTS["offense_score"] * stats["offense_score"] +
+        WEIGHTS["defense_score"] * stats["defense_score"] +
+        WEIGHTS["point_diff_score"] * stats["point_diff_score"] +
+        WEIGHTS["recent_score"] * stats["recent_score"] +
+        WEIGHTS["home_score"] * stats["home_score"] +
+        WEIGHTS["away_score"] * stats["away_score"] +
+        WEIGHTS["sos_score"] * stats["sos_score"] +
+        WEIGHTS["elo_score"] * stats["elo_score"]
+    )
+
+    stats = stats.sort_values(
+        "power_score", ascending=False, kind="stable"
+    )
+
+    stats.insert(0, "rank", range(1, len(stats) + 1))
+    return stats
+
+
+# =======================================================
+# Step 10: Build a full Power Score snapshot
+# =======================================================
+
+def calculate_all_stats(games):
+    """Reuse the complete V1.5 calculation for current and past snapshots."""
+    season_stats = calculate_team_stats(games)
+    recent_stats = calculate_recent_stats(games, RECENT_GAMES)
+    home_stats = calculate_venue_stats(games, "home")
+    away_stats = calculate_venue_stats(games, "away")
+    neutral_stats = calculate_venue_stats(games, "neutral")
+    sos_stats = calculate_strength_of_schedule(games)
+    elo_stats, elo_history = calculate_elo_ratings(games)
+
+    stats = (
+        season_stats
+        .join(recent_stats)
+        .join(home_stats)
+        .join(away_stats)
+        .join(neutral_stats)
+        .join(sos_stats)
+        .join(elo_stats)
+    )
+
+    return calculate_power_score(stats), elo_history
+
+
+# =======================================================
+# Step 11: Walk-forward historical backtesting (new in V1.6)
+# =======================================================
+
+BACKTEST_MODELS = ("power_score", "elo", "win_pct", "home_baseline")
+
+BACKTEST_COLUMNS = [
+    "season", "game_id", "gameday", "venue", "home_team", "away_team",
+    "home_points", "away_points", "actual_result", "actual_winner",
+    "home_games_before", "away_games_before", "eligible", "skip_reason",
+    "home_power_score", "away_power_score", "home_win_pct", "away_win_pct",
+    "home_elo_before", "away_elo_before", "home_elo_expected_score",
+]
+for model in BACKTEST_MODELS:
+    BACKTEST_COLUMNS += [
+        f"{model}_pick", f"{model}_predicted_team", f"{model}_credit"
+    ]
+
+SUMMARY_COLUMNS = [
+    "season", "model", "completed_games", "skipped_warmup_games",
+    "eligible_games", "eligible_ties", "evaluated_non_ties",
+    "correct_picks", "incorrect_picks", "no_picks",
+    "credited_correct", "accuracy_pct",
+]
+
+
+def choose_winner(home_value, away_value):
+    """Return the stronger side, or no_pick when the two values are equal."""
+    if math.isclose(home_value, away_value, rel_tol=0.0, abs_tol=1e-9):
+        return "no_pick"
+    return "home" if home_value > away_value else "away"
+
+
+def prediction_credit(pick, actual_result):
+    """Winner accuracy: 1 correct, 0 wrong, 0.5 no-pick (coin-flip credit).
+
+    Actual tied games have no winner and are excluded from winner accuracy.
+    """
+    if actual_result == "tie":
+        return float("nan")
+    if pick == "no_pick":
+        return 0.5
+    return float(pick == actual_result)
+
+
+def walk_forward_backtest(df, season, min_games=BACKTEST_MIN_GAMES):
+    """Replay completed regular-season games without look-ahead leakage.
+
+    For each game date, create one snapshot using only completed games
+    strictly before that date. Same-day games cannot affect each other's
+    predictions. Ratings reset at the start of each season.
+
+    A game becomes eligible only after BOTH teams have at least min_games
+    prior games. Evaluate all four methods on exactly the same eligible
+    non-tied games; retain skipped and tied games in the detail report.
+    """
+    if min_games < 1:
+        raise ValueError("Minimum prior games must be at least 1.")
+
+    games = prepare_team_games(df, season)
+    if games.empty:
+        return pd.DataFrame(columns=BACKTEST_COLUMNS)
+
+    dates = games["gameday"].dt.normalize()
+    home_rows = games.loc[games["is_home_team"]].sort_values(
+        ["gameday", "game_id"], kind="stable"
+    )
+    results = []
+
+    # Group by date instead of individual games. This also avoids using
+    # results from a game on the same date when kickoff times are unknown.
+    for day, today in home_rows.groupby(
+        home_rows["gameday"].dt.normalize(), sort=True
+    ):
+        prior = games.loc[dates < day]
+        prior_counts = prior.groupby("team").size().to_dict()
+
+        eligible_today = any(
+            prior_counts.get(game.team, 0) >= min_games
+            and prior_counts.get(game.opponent, 0) >= min_games
+            for game in today.itertuples(index=False)
+        )
+
+        # Calculate the entire existing model only once for this date.
+        snapshot = None
+        if eligible_today:
+            snapshot, _ = calculate_all_stats(prior)
+
+        for game in today.itertuples(index=False):
+            home = game.team
+            away = game.opponent
+            home_count = prior_counts.get(home, 0)
+            away_count = prior_counts.get(away, 0)
+            eligible = home_count >= min_games and away_count >= min_games
+
+            actual_result = "home" if game.win else (
+                "away" if game.loss else "tie"
+            )
+            actual_winner = (
+                home if actual_result == "home" else
+                away if actual_result == "away" else "TIE"
+            )
+
+            record = {
+                "season": season,
+                "game_id": game.game_id,
+                "gameday": game.gameday,
+                "venue": game.venue,
+                "home_team": home,
+                "away_team": away,
+                "home_points": game.points_for,
+                "away_points": game.points_against,
+                "actual_result": actual_result,
+                "actual_winner": actual_winner,
+                "home_games_before": home_count,
+                "away_games_before": away_count,
+                "eligible": eligible,
+                "skip_reason": "" if eligible else "insufficient_prior_games",
+            }
+
+            if eligible:
+                home_stats = snapshot.loc[home]
+                away_stats = snapshot.loc[away]
+                home_elo = home_stats["elo_rating"]
+                away_elo = away_stats["elo_rating"]
+                advantage = ELO_HOME_ADVANTAGE if game.venue == "home" else 0.0
+                elo_expected = expected_elo_score(home_elo + advantage, away_elo)
+
+                record.update({
+                    "home_power_score": home_stats["power_score"],
+                    "away_power_score": away_stats["power_score"],
+                    "home_win_pct": home_stats["win_pct"],
+                    "away_win_pct": away_stats["win_pct"],
+                    "home_elo_before": home_elo,
+                    "away_elo_before": away_elo,
+                    "home_elo_expected_score": elo_expected,
+                })
+
+                # The existing combined Power Score is a relative ranking,
+                # not a calibrated probability. Pick its higher-rated team.
+                picks = {
+                    "power_score": choose_winner(
+                        home_stats["power_score"], away_stats["power_score"]
+                    ),
+                    "elo": choose_winner(elo_expected, 1.0 - elo_expected),
+                    "win_pct": choose_winner(
+                        home_stats["win_pct"], away_stats["win_pct"]
+                    ),
+                    # True home venue: always pick the home team.
+                    # Neutral venue: no pick; use 50/50 credit.
+                    "home_baseline": "home" if game.venue == "home" else "no_pick",
+                }
+
+                for model, pick in picks.items():
+                    record[f"{model}_pick"] = pick
+                    record[f"{model}_predicted_team"] = (
+                        home if pick == "home" else
+                        away if pick == "away" else "NO_PICK"
+                    )
+                    record[f"{model}_credit"] = prediction_credit(pick, actual_result)
+
+            results.append(record)
+
+    return pd.DataFrame(results, columns=BACKTEST_COLUMNS)
+
+
+def summarize_backtests(predictions):
+    """Summarize accuracy by season and across all seasons.
+
+    Accuracy uses the same eligible non-tied games for every model and
+    gives half credit to no-pick cases rather than hiding them.
+    """
+    if predictions.empty:
+        return pd.DataFrame(columns=SUMMARY_COLUMNS)
+
+    groups = [
+        (str(season), group) for season, group in predictions.groupby("season")
+    ]
+    groups.append(("ALL", predictions))
+    rows = []
+
+    for season_label, group in groups:
+        eligible = group.loc[group["eligible"]]
+        evaluated = eligible.loc[eligible["actual_result"] != "tie"]
+
+        for model in BACKTEST_MODELS:
+            credit = evaluated[f"{model}_credit"]
+            picks = evaluated[f"{model}_pick"]
+            if credit.isna().any():
+                raise ValueError("Eligible non-tied games must have prediction credit.")
+
+            total_credit = float(credit.sum())
+            rows.append({
+                "season": season_label,
+                "model": model,
+                "completed_games": len(group),
+                "skipped_warmup_games": len(group) - len(eligible),
+                "eligible_games": len(eligible),
+                "eligible_ties": len(eligible) - len(evaluated),
+                "evaluated_non_ties": len(evaluated),
+                "correct_picks": int((credit == 1.0).sum()),
+                "incorrect_picks": int((credit == 0.0).sum()),
+                "no_picks": int((picks == "no_pick").sum()),
+                "credited_correct": total_credit,
+                "accuracy_pct": (
+                    100.0 * total_credit / len(evaluated)
+                    if len(evaluated) else float("nan")
+                ),
+            })
+
+    return pd.DataFrame(rows, columns=SUMMARY_COLUMNS)
+
+
+def run_backtests(df, seasons, min_games, report_dir):
+    """Run each selected season, export predictions and summary."""
+    frames = []
+
+    for season in sorted(set(seasons)):
+        print(f"Backtesting season {season}...", flush=True)
+        predictions = walk_forward_backtest(df, season, min_games)
+
+        if predictions.empty:
+            print(f"No completed regular-season games for {season}. Skipping.")
+            continue
+
+        frames.append(predictions)
+
+    if not frames:
+        print("No completed regular-season games in the requested backtest seasons.")
+        return
+
+    predictions = pd.concat(frames, ignore_index=True)
+    summary = summarize_backtests(predictions)
+
+    print("\nHISTORICAL BACKTEST — WINNER ACCURACY (%)\n")
+    columns = [
+        "season", "model", "completed_games", "skipped_warmup_games",
+        "eligible_ties", "evaluated_non_ties", "correct_picks", "no_picks",
+        "accuracy_pct",
+    ]
+    print(summary[columns].round(2).to_string(index=False, na_rep="N/A"))
+    print("Actual ties are excluded; no-pick results receive half credit.")
+    print("All models use the same eligible games. Higher accuracy is better.")
+    print("These results evaluate game-winner selection, not Super Bowl probabilities.")
+
+    report_dir.mkdir(parents=True, exist_ok=True)
+    prediction_file = report_dir / "backtest_predictions_v1.6.csv"
+    summary_file = report_dir / "backtest_summary_v1.6.csv"
+    predictions.to_csv(prediction_file, index=False, float_format="%.6f")
+    summary.to_csv(summary_file, index=False, float_format="%.6f")
+
+    print(f"\nBacktest predictions saved to: {prediction_file}")
+    print(f"Backtest summary saved to: {summary_file}")
+
+
+# =======================================================
+# Step 12: Current season ranking and main program
+# =======================================================
+
+def print_current_rankings(df, season, report_dir):
+    games = prepare_team_games(df, season)
+
+    if games.empty:
+        print(f"No completed regular-season games for {season}.")
+        return
+
+    print(f"Latest game date: {games['gameday'].max().date()}")
+    print(f"Completed regular-season games: {len(games) // 2}")
+
+    # Same V1.5 statistical model, with unchanged scoring weights.
+    stats, elo_history = calculate_all_stats(games)
+
+    ranking_columns = [
+        "rank", "games_played", "wins", "losses", "ties",
+        "win_pct", "avg_points_for", "avg_points_against",
+        "avg_point_diff", "recent_win_pct",
+        "home_win_pct", "away_win_pct", "sos_win_pct", "elo_rating", "power_score",
+    ]
+
+    venue_columns = [
+        "home_games", "home_wins", "home_losses", "home_ties",
+        "home_win_pct", "home_avg_points_for",
+        "home_avg_points_against", "home_point_diff",
+        "away_games", "away_wins", "away_losses", "away_ties",
+        "away_win_pct", "away_avg_points_for",
+        "away_avg_points_against", "away_point_diff",
+        "neutral_games",
+    ]
+
+    print("\nNFL POWER RANKINGS\n")
+    print(stats[ranking_columns].round(3).to_string(na_rep="N/A"))
+
+    print("\nHOME AND AWAY PERFORMANCE\n")
+    print(stats[venue_columns].round(3).to_string(na_rep="N/A"))
+
+    # Show the toughest completed schedules first.
+    print("\nSTRENGTH OF SCHEDULE\n")
+    sos_columns = ["sos_win_pct", "sos_games_with_data", "sos_coverage", "sos_score"]
+    print(stats[sos_columns].sort_values(
+        "sos_win_pct", ascending=False, kind="stable"
+    ).round(3).to_string(na_rep="N/A"))
+
+    print("\nELO RATINGS\n")
+    elo_columns = ["elo_rating", "elo_games", "elo_change", "elo_score"]
+    print(stats[elo_columns].sort_values(
+        "elo_rating", ascending=False, kind="stable"
+    ).round(3).to_string())
+
+    print("\nTOP FIVE TEAMS BY POWER SCORE\n")
+    print(stats[["rank", "power_score"]].head(5).round(3).to_string())
+
+    # Export every statistic, including neutral-site metrics.
+    report_dir.mkdir(parents=True, exist_ok=True)
+    output_file = report_dir / f"team_stats_{season}_v1.6.csv"
+    history_file = report_dir / f"elo_game_history_{season}_v1.6.csv"
+    stats.to_csv(output_file, float_format="%.6f")
+    elo_history.to_csv(history_file, index=False, float_format="%.6f")
+
+    print(f"\nResults saved to: {output_file}")
+    print(f"Elo game history saved to: {history_file}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="NFL Super Bowl Prediction Engine - Version 1.6"
+    )
+    parser.add_argument("--csv", type=Path, default=CSV_FILE,
+                        help="Path to games.csv")
+    parser.add_argument("--report-dir", type=Path, default=REPORT_DIR,
+                        help="Directory for generated CSV reports")
+    parser.add_argument("--season", type=int, default=SEASON,
+                        help="Season for the current Power Score rankings")
+    parser.add_argument("--backtest-seasons", type=int, nargs="+",
+                        help="Seasons to backtest; default: ranking season and previous two")
+    parser.add_argument("--min-games", type=int, default=BACKTEST_MIN_GAMES,
+                        help="Minimum previous games per team for a backtest prediction")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--no-backtest", action="store_true",
+                      help="Generate current rankings only")
+    mode.add_argument("--backtest-only", action="store_true",
+                      help="Evaluate historical games only")
+    args = parser.parse_args(argv)
+
+    if args.min_games < 1:
+        parser.error("--min-games must be at least 1.")
+
+    csv_file = args.csv.expanduser().resolve()
+    report_dir = args.report_dir.expanduser().resolve()
+    if not csv_file.is_file():
+        parser.error(
+            f"CSV file not found: {csv_file}. "
+            "Check the path or use --csv /path/to/games.csv."
+        )
+
+    print("=" * 70)
+    print("NFL SUPER BOWL PREDICTION ENGINE")
+    print("Version: 1.6")
+    print(f"Ranking season: {args.season}")
+    print(f"Recent performance window: {RECENT_GAMES} games")
+    print(f"Elo: initial={ELO_INITIAL_RATING:g}, K={ELO_K_FACTOR:g}, "
+          f"home advantage={ELO_HOME_ADVANTAGE:g}")
+    print("=" * 70)
+    print(f"CSV file: {csv_file}")
+
+    df = load_data(csv_file)
+
+    if not args.backtest_only:
+        print_current_rankings(df, args.season, report_dir)
+
+    if not args.no_backtest:
+        seasons = args.backtest_seasons or list(
+            range(args.season - BACKTEST_NUM_SEASONS + 1, args.season + 1)
+        )
+        print(f"\nBacktest seasons: {sorted(set(seasons))}")
+        print(f"Minimum prior games per team: {args.min_games}")
+        run_backtests(df, seasons, args.min_games, report_dir)
+
+
+if __name__ == "__main__":
+    main()
